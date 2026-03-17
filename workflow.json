@@ -1,0 +1,895 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// ── JSEARCH SCRAPER ──────────────────────────────────────────────\n// Consolidated queries, date_posted=3days, no experience filter.\n// Retry + rate limiting.\n// Paginates up to 3 pages per query (reduced from 6).\n\nconst config  = $('⚙️ Central Pipeline Config1').first().json;\nconst API_KEY = config.rapidapi_key;\nconst QUERIES = config.jsearch_queries;\nconst RETRY   = config.retry_config;\nconst DELAYS  = config.rate_limits;\n\nconst MAX_PAGES = 3;\nconst PAGE_SIZE = 10;\n\nasync function fetchWithRetry(url, opts, attempts, backoff) {\n  for (let i = 0; i < attempts; i++) {\n    try {\n      return await this.helpers.httpRequest({ ...opts, url });\n    } catch (e) {\n      const status = e?.response?.status;\n      if (status === 429 || status >= 500 || !status) {\n        if (i < attempts - 1) { await new Promise(r => setTimeout(r, backoff * Math.pow(3, i))); continue; }\n      }\n      throw e;\n    }\n  }\n}\n\nconst allJobs  = [];\nconst seenIds  = new Set();\n\nfor (const { query, remote, country } of QUERIES) {\n  for (let page = 1; page <= MAX_PAGES; page++) {\n    const qs = {\n      query,\n      remote_jobs_only: remote,\n      date_posted:      '3days',\n      page:             String(page),\n      num_pages:        '1',\n    };\n    if (remote === 'false' && country) qs.country = country;\n\n    let body;\n    try {\n      body = await fetchWithRetry.call(this,\n        'https://jsearch.p.rapidapi.com/search',\n        {\n          method:  'GET',\n          qs,\n          headers: { 'x-rapidapi-host': 'jsearch.p.rapidapi.com', 'x-rapidapi-key': API_KEY },\n          json: true,\n        },\n        RETRY.retry_attempts, RETRY.retry_backoff_ms\n      );\n    } catch (err) {\n      console.log(`JSearch page ${page} failed for \"${query}\": ${err.message}`);\n      break;\n    }\n\n    const jobs = body?.data || [];\n    if (jobs.length === 0) break;\n\n    for (const job of jobs) {\n      const id = String(job.job_id || '');\n      if (!id || seenIds.has(id)) continue;\n      seenIds.add(id);\n\n      const qualifications   = (job.job_highlights?.Qualifications   || []).join(' | ');\n      const responsibilities = (job.job_highlights?.Responsibilities || []).join(' | ');\n\n      allJobs.push({ json: {\n        id:              `jsearch-${id}`,\n        title:           job.job_title     || '',\n        company:         job.employer_name || '',\n        link:            job.job_apply_link || '',\n        source:          'JSearch',\n        type:            job.job_is_remote ? 'remote' : 'full-time',\n        location:        [job.job_city, job.job_state, job.job_country].filter(Boolean).join(', '),\n        description:     `${job.job_description || ''} ${qualifications} ${responsibilities}`.substring(0, 500),\n        date:            job.job_posted_at_datetime_utc || '',\n        salary:          job.job_min_salary && job.job_max_salary\n                           ? `${job.job_salary_currency || '$'}${job.job_min_salary}-${job.job_max_salary}`\n                           : 'Not specified',\n        required_skills: Array.isArray(job.job_required_skills) ? job.job_required_skills.join(', ') : '',\n        tags:            '',\n      } });\n    }\n\n    if (jobs.length < PAGE_SIZE) break;\n    await new Promise(r => setTimeout(r, DELAYS.jsearch_delay_ms));\n  }\n}\n\nconsole.log(`JSearch: ${allJobs.length} jobs`);\nreturn allJobs.length > 0 ? allJobs : [{ json: { _empty: true, source: 'JSearch' } }];"
+      },
+      "id": "c500821c-e2df-4aa6-9558-b7371dcf47cc",
+      "name": "🔍 JSearch — Fetch & Normalise1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1152,
+        15040
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── GLASSDOOR GRAPHQL DEBUG — dump everything raw ────────────────────────────\n// Single search, returns raw response so we can see exact structure.\n\nconst GD_HEADERS = {\n  'User-Agent':       'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',\n  'Accept':           'application/json, text/plain, */*',\n  'Accept-Language':  'en-US,en;q=0.9',\n  'Referer':          'https://www.glassdoor.co.in/',\n  'Origin':           'https://www.glassdoor.co.in',\n  'gd-csrf-token':    'undefined',\n  'apollographql-client-name':    'job-search-next',\n  'apollographql-client-version': '4.65.4',\n  'content-type':     'application/json',\n};\n\nconst QUERY = {\n  operationName: 'JobSearchResultsQuery',\n  variables: {\n    excludeJobListingIds: [],\n    keyword:       'software engineer',\n    locationId:    115,\n    locationType:  'NATION',\n    numJobsToShow: 10,\n    pageCursor:    null,\n    pageNumber:    1,\n    filterParams:  [\n      { filterKey: 'fromAge',        values: '3' },\n      { filterKey: 'remoteWorkType', values: '1' },\n    ],\n    sort: 'date',\n  },\n  query: `query JobSearchResultsQuery($keyword: String, $locationId: Int, $locationType: LocationTypeEnum, $numJobsToShow: Int, $pageNumber: Int, $filterParams: [FilterParams], $sort: SortOrderEnum) {\n    jobListings(\n      contextHolder: {\n        searchParams: {\n          keyword: $keyword\n          locationId: $locationId\n          locationType: $locationType\n          numPerPage: $numJobsToShow\n          pageNumber: $pageNumber\n          filterParams: $filterParams\n          sort: $sort\n        }\n      }\n    ) {\n      jobListings {\n        jobview {\n          header {\n            jobTitle\n            employerName\n            locationName\n            payPeriod\n            payRange { min max currency }\n            listed\n            applyUrl\n          }\n          job { descriptionText }\n        }\n      }\n    }\n  }`,\n};\n\nlet response;\nlet responseStatus = 'unknown';\nlet responseBody   = null;\nlet responseError  = null;\n\ntry {\n  response = await this.helpers.httpRequest({\n    method:              'POST',\n    url:                 'https://www.glassdoor.co.in/graph',\n    headers:             GD_HEADERS,\n    body:                QUERY,\n    json:                true,\n    returnFullResponse:  true,\n    ignoreHttpStatusErrors: true,\n  });\n  responseStatus = response.statusCode;\n  responseBody   = response.body;\n} catch (e) {\n  responseError = e.message;\n}\n\n// Also try the .com variant\nlet response2;\nlet responseStatus2 = 'unknown';\nlet responseBody2   = null;\n\ntry {\n  response2 = await this.helpers.httpRequest({\n    method:              'POST',\n    url:                 'https://www.glassdoor.com/graph',\n    headers:             {\n      ...GD_HEADERS,\n      'Referer': 'https://www.glassdoor.com/',\n      'Origin':  'https://www.glassdoor.com',\n    },\n    body:                QUERY,\n    json:                true,\n    returnFullResponse:  true,\n    ignoreHttpStatusErrors: true,\n  });\n  responseStatus2 = response2.statusCode;\n  responseBody2   = response2.body;\n} catch (e) {\n  responseBody2 = { error: e.message };\n}\n\n// Also try fetching homepage first to get csrf token\nlet csrfToken   = null;\nlet homepageStatus = 'unknown';\ntry {\n  const homepage = await this.helpers.httpRequest({\n    method: 'GET',\n    url:    'https://www.glassdoor.co.in/',\n    headers: {\n      'User-Agent':      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',\n      'Accept':          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',\n      'Accept-Language': 'en-US,en;q=0.9',\n    },\n    returnFullResponse:  true,\n    ignoreHttpStatusErrors: true,\n  });\n  homepageStatus = homepage.statusCode;\n  // Extract CSRF token from cookies or HTML\n  const setCookie = homepage.headers?.['set-cookie'] || [];\n  const cookieStr = Array.isArray(setCookie) ? setCookie.join('; ') : String(setCookie);\n  const csrfMatch = cookieStr.match(/gdId=([^;]+)/) || cookieStr.match(/CSRF=([^;]+)/) || cookieStr.match(/csrf=([^;]+)/i);\n  if (csrfMatch) csrfToken = csrfMatch[1];\n  // Also look in HTML\n  const bodyText = typeof homepage.body === 'string' ? homepage.body : JSON.stringify(homepage.body);\n  const htmlCsrf = bodyText.match(/\"csrf[Tt]oken\"\\s*:\\s*\"([^\"]+)\"/) || bodyText.match(/csrfToken['\"]\\s*[=:]\\s*['\"]([^'\"]+)/);\n  if (htmlCsrf) csrfToken = htmlCsrf[1];\n\n  console.log('Homepage cookies:', cookieStr.substring(0, 500));\n  console.log('CSRF token found:', csrfToken);\n} catch(e) {\n  console.log('Homepage fetch failed:', e.message);\n}\n\nreturn [{\n  json: {\n    // .co.in result\n    coIn: {\n      status:  responseStatus,\n      error:   responseError,\n      // Full raw body — don't truncate so we see exact structure\n      body:    responseBody,\n      // Top level keys if it's an object\n      bodyKeys: responseBody && typeof responseBody === 'object' ? Object.keys(responseBody) : [],\n      // If data exists, show its keys\n      dataKeys: responseBody?.data ? Object.keys(responseBody.data) : [],\n      // How many listings came back\n      listingCount: responseBody?.data?.jobListings?.jobListings?.length ?? 'N/A',\n      // First listing raw\n      firstListing: responseBody?.data?.jobListings?.jobListings?.[0] ?? null,\n      // Errors array from GraphQL\n      graphqlErrors: responseBody?.errors ?? null,\n    },\n    // .com result\n    com: {\n      status:       responseStatus2,\n      bodyKeys:     responseBody2 && typeof responseBody2 === 'object' ? Object.keys(responseBody2) : [],\n      listingCount: responseBody2?.data?.jobListings?.jobListings?.length ?? 'N/A',\n      graphqlErrors:responseBody2?.errors ?? null,\n      firstListing: responseBody2?.data?.jobListings?.jobListings?.[0] ?? null,\n    },\n    // CSRF findings\n    csrf: {\n      homepageStatus,\n      csrfToken,\n    },\n  }\n}];"
+      },
+      "id": "2df529d0-dc68-4112-bc2e-6554eea1c707",
+      "name": "🕷️ Glassdoor — Apify Scraper2",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1152,
+        15232
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── GLOBAL DEDUPE & SCORE ────────────────────────────────────────\n// Two-layer deduplication:\n//   1. Primary key:  normalized link\n//   2. Fallback key: normalized(title + company)\n// Normalization: lowercase, strip senior/junior/staff/lead/sr/jr,\n//   strip parentheses content, trim.\n// Scoring:\n//   base 5 + skill matches (cap 3) + title bonuses + location + source weight\n// Cap at 10.\n\nconst config  = $('⚙️ Central Pipeline Config1').first().json;\nconst SKILLS  = config.your_skills;\nconst LOCS    = config.preferred_locations;\nconst SW      = config.source_weights;\nconst SCORING = config.scoring_weights;\n\nconst skillRegex    = new RegExp(SKILLS.join('|'), 'i');\nconst locationRegex = new RegExp(['bangalore','bengaluru','india',...LOCS].join('|'), 'i');\n\nfunction normalizeTitle(t) {\n  return (t || '')\n    .toLowerCase()\n    .replace(/\\([^)]*\\)/g, '')\n    .replace(/\\b(senior|junior|staff|lead|sr|jr|principal|associate|mid|entry|intermediate)\\b/gi, '')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction normalizeLink(l) {\n  try {\n    const u = new URL(l);\n    return (u.hostname + u.pathname).toLowerCase().replace(/\\/+$/, '');\n  } catch { return (l || '').toLowerCase().trim(); }\n}\n\nconst items    = $input.all();\nconst seenLink = new Set();\nconst seenKey  = new Set();\nconst output   = [];\nconst stats    = { total: items.length, skipped_empty: 0, skipped_dup: 0 };\n\nfor (const item of items) {\n  if (item.json._empty) { stats.skipped_empty++; continue; }\n  if (item.json.title === 'SCRAPE_ERROR') { stats.skipped_empty++; continue; }\n\n  const link    = normalizeLink(item.json.link || '');\n  const titleCo = `${normalizeTitle(item.json.title)}-${(item.json.company||'').toLowerCase().trim()}`;\n\n  if (link && seenLink.has(link)) { stats.skipped_dup++; continue; }\n  if (!link && seenKey.has(titleCo)) { stats.skipped_dup++; continue; }\n  if (link) seenLink.add(link);\n  seenKey.add(titleCo);\n\n  const title   = (item.json.title       || '').toLowerCase();\n  const desc    = (item.json.description || '').toLowerCase();\n  const allText = `${title} ${desc} ${(item.json.tags||'').toLowerCase()}`;\n  const loc     = (item.json.location    || '').toLowerCase();\n  const src     = (item.json.source      || '').toLowerCase().replace(/\\s/g,'');\n\n  // Skill matches\n  const matchingSkills = SKILLS.filter(s => allText.includes(s.toLowerCase()));\n  let score = SCORING.base;\n  score += Math.min(matchingSkills.length, 3) * SCORING.skill_match;\n\n  // Title bonuses\n  if (/ai engineer|llm|generative ai|genai|rag|machine learning|ml engineer/.test(title)) score += SCORING.ai_ml_title;\n  if (/data engineer|pyspark|databricks|spark/.test(title)) score += SCORING.data_eng_title;\n\n  // Location bonus\n  if (locationRegex.test(loc)) score += SCORING.preferred_location;\n\n  // Source weight multiplier\n  const srcKey   = src === 'hackernews' ? 'hackernews' : src === 'remoteok' ? 'remoteok' : src === 'remotive' ? 'remotive' : src === 'weworkremotely' ? 'weworkremotely' : src === 'glassdoor' ? 'glassdoor' : 'jsearch';\n  const srcWeight = SW[srcKey] || 1.0;\n  score = score * srcWeight;\n\n  const finalScore = Math.min(Math.round(score * 10) / 10, SCORING.max_score);\n\n  const fiscalFriendly =\n    /worldwide|anywhere|remote|india/.test(loc) ||\n    /contractor|independent/.test(allText) ||\n    (!/us only|eu only|uk only/.test(allText));\n\n  output.push({ json: {\n    ...item.json,\n    matchingSkills:   matchingSkills.join(', '),\n    relevanceScore:   finalScore,\n    fiscalCompatible: fiscalFriendly ? 'Yes' : 'Review',\n    processedDate:    new Date().toISOString(),\n    status:           'New',\n  } });\n}\n\nstats.output = output.length;\nconsole.log(`Dedupe & Score: ${JSON.stringify(stats)}`);\n\n// Attach stats for observability\noutput.push({ json: { _stats: true, stats } });\nreturn output.length > 1 ? output : [{ json: { _empty: true, source: 'all', stats } }];"
+      },
+      "id": "69e5f87c-88ff-4cc8-a047-78c9e3b55fda",
+      "name": "🧹 Global Dedupe & Score1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        14752
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "filter-stats",
+              "leftValue": "={{ $json._stats }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            },
+            {
+              "id": "filter-empty",
+              "leftValue": "={{ $json._empty }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0381753f-8de1-428c-8f2f-a20166b2af81",
+      "name": "🔽 Filter Valid Jobs1",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [
+        1824,
+        14656
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false
+          },
+          "conditions": [
+            {
+              "id": "filter-stats-only",
+              "leftValue": "={{ $json._stats }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "075c5260-9583-4858-9874-7793bdc71e87",
+      "name": "📊 Filter Stats Item1",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [
+        1824,
+        14848
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "search",
+        "base": {
+          "__rl": true,
+          "value": "YOUR_AIRTABLE_BASE_ID",
+          "mode": "list",
+          "cachedResultName": "Untitled Base",
+          "cachedResultUrl": "https://airtable.com/YOUR_AIRTABLE_BASE_ID"
+        },
+        "table": {
+          "__rl": true,
+          "value": "YOUR_AIRTABLE_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "Jobs",
+          "cachedResultUrl": "https://airtable.com/YOUR_AIRTABLE_BASE_ID/YOUR_AIRTABLE_TABLE_ID"
+        },
+        "filterByFormula": "={Link}='{{ $json.link }}'",
+        "options": {
+          "fields": [
+            "Link"
+          ]
+        }
+      },
+      "id": "f00b1a83-6da3-48ea-87aa-2179aaf5b6b5",
+      "name": "🔎 Airtable — Check Duplicate1",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2,
+      "position": [
+        2048,
+        14656
+      ],
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "z8PoSN8tf2mbArh4",
+          "name": "Airtable Personal Access Token account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "id": "no-existing-record",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "02e75e13-c62c-4918-892f-104939343f1c",
+      "name": "🆕 Filter New Jobs Only1",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [
+        2272,
+        14656
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 10,
+        "options": {}
+      },
+      "id": "531f2eb0-7604-4200-b426-e1df591ad54a",
+      "name": "📦 Batch Jobs (10)1",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2496,
+        14656
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "base": {
+          "__rl": true,
+          "value": "YOUR_AIRTABLE_BASE_ID",
+          "mode": "list",
+          "cachedResultName": "Untitled Base",
+          "cachedResultUrl": "https://airtable.com/YOUR_AIRTABLE_BASE_ID"
+        },
+        "table": {
+          "__rl": true,
+          "value": "YOUR_AIRTABLE_TABLE_ID",
+          "mode": "list",
+          "cachedResultName": "Jobs",
+          "cachedResultUrl": "https://airtable.com/YOUR_AIRTABLE_BASE_ID/YOUR_AIRTABLE_TABLE_ID"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Title": "={{ $json.title }}",
+            "Company": "={{ $json.company }}",
+            "Link": "={{ $json.link }}",
+            "Source": "={{ $json.source }}",
+            "Type": "={{ $json.type }}",
+            "Location": "={{ $json.location }}",
+            "Description": "={{ $json.description }}",
+            "Date": "={{ $json.date }}",
+            "Salary": "={{ $json.salary }}",
+            "MatchingTools": "={{ $json.matchingSkills }}",
+            "RelevanceScore": "={{ $json.relevanceScore }}",
+            "FiscalCompatible": "={{ $json.fiscalCompatible }}",
+            "ProcessedDate": "={{ $json.processedDate }}",
+            "Status": "={{ $json.status }}",
+            "aiScore": 0,
+            "finalScore": 0
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Title",
+              "displayName": "Title",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Link",
+              "displayName": "Link",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Source",
+              "displayName": "Source",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Type",
+              "displayName": "Type",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Location",
+              "displayName": "Location",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Description",
+              "displayName": "Description",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Salary",
+              "displayName": "Salary",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "MatchingTools",
+              "displayName": "MatchingTools",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "RelevanceScore",
+              "displayName": "RelevanceScore",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "FiscalCompatible",
+              "displayName": "FiscalCompatible",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ProcessedDate",
+              "displayName": "ProcessedDate",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "aiScore",
+              "displayName": "aiScore",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "finalScore",
+              "displayName": "finalScore",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "b238a79c-cfeb-4542-87d4-064405a23626",
+      "name": "💾 Save to Airtable (Batch)1",
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2,
+      "position": [
+        2720,
+        14656
+      ],
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "z8PoSN8tf2mbArh4",
+          "name": "Airtable Personal Access Token account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── PIPELINE SUMMARY ────────────────────────────────────────────\n// Collects stats from the _stats item passed through the pipeline.\n// Computes final counts and formats a summary message.\n\nconst config    = $('⚙️ Central Pipeline Config1').first().json;\nconst startTime = new Date(config.pipeline_start_time);\nconst endTime   = new Date();\nconst runtimeMs = endTime - startTime;\nconst runtimeMin = (runtimeMs / 60000).toFixed(1);\n\nconst statsItems = $input.all().filter(i => i.json._stats);\nconst stats = statsItems.length > 0 ? statsItems[0].json.stats : {};\n\n// Count saved items from Airtable save node output\nconst savedItems = $input.all().filter(i => !i.json._stats && i.json.id);\n\nconst summary = [\n  '🤖 *Job Pipeline Run Complete*',\n  `📅 ${new Date().toUTCString()}`,\n  `⏱️ Runtime: ${runtimeMin} minutes`,\n  '',\n  `📥 Total scraped:     ${stats.total || 'N/A'}`,\n  `🗑️ Skipped (empty):   ${stats.skipped_empty || 0}`,\n  `♻️ Skipped (dup):     ${stats.skipped_dup || 0}`,\n  `✅ Unique jobs:       ${stats.output || 0}`,\n  `💾 Inserted to AT:   ${savedItems.length}`,\n].join('\\n');\n\nconsole.log(summary);\nreturn [{ json: { summary, runtimeMin, stats, insertedCount: savedItems.length } }];"
+      },
+      "id": "fb312d05-911f-458c-ab11-8b0b4e386191",
+      "name": "📊 Pipeline Summary1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2048,
+        14848
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.summary }}",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "64afeba3-4c3c-4db8-ace9-f7e2811ded78",
+      "name": "📬 Notify — Telegram1",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2272,
+        14848
+      ],
+      "webhookId": "YOUR_TELEGRAM_WEBHOOK_ID",
+      "notes": "Replace YOUR_TELEGRAM_CHAT_ID and credential with your actual Telegram bot config. Alternatively swap this node for a Slack node."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 12
+            }
+          ]
+        }
+      },
+      "id": "7524f978-2db5-440d-bc58-2c2e7bf1ecfd",
+      "name": "⏰ Schedule: Every 12 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        14752
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── REMOTIVE SCRAPER ────────────────────────────────────────────\n// Queries the free Remotive public API.\n// Uses single compiled RegExp for keyword matching.\n// Implements retry with exponential backoff.\n\nconst config   = $('⚙️ Central Pipeline Config1').first().json;\nconst KEYWORDS = config.job_keywords;\nconst LOCS     = config.preferred_locations;\nconst QUERIES  = config.remotive_queries;\nconst RETRY    = config.retry_config;\nconst DELAYS   = config.rate_limits;\n\nconst keywordRegex  = new RegExp(KEYWORDS.join('|'), 'i');\nconst locationRegex = new RegExp(LOCS.join('|'), 'i');\n\nasync function fetchWithRetry(url, opts, attempts, backoff) {\n  for (let i = 0; i < attempts; i++) {\n    try {\n      return await this.helpers.httpRequest({ ...opts, url });\n    } catch (e) {\n      if (i === attempts - 1) throw e;\n      await new Promise(r => setTimeout(r, backoff * Math.pow(3, i)));\n    }\n  }\n}\n\nconst allJobs = [];\nconst seenIds = new Set();\n\nfor (const query of QUERIES) {\n  let body;\n  try {\n    body = await fetchWithRetry.call(this,\n      `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(query)}`,\n      { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0' }, json: true },\n      RETRY.retry_attempts, RETRY.retry_backoff_ms\n    );\n  } catch (e) {\n    console.log(`Remotive query \"${query}\" failed: ${e.message}`);\n    continue;\n  }\n\n  for (const job of (body?.jobs ?? [])) {\n    const id = String(job.id ?? '');\n    if (!id || seenIds.has(id)) continue;\n    seenIds.add(id);\n\n    const title    = job.title || '';\n    const location = job.candidate_required_location || '';\n    const desc     = (job.description || '').replace(/<[^>]+>/g, ' ');\n    const text     = `${title} ${desc}`;\n\n    if (!keywordRegex.test(text)) continue;\n    if (location && !locationRegex.test(location) && !/worldwide|anywhere/i.test(location)) continue;\n\n    allJobs.push({ json: {\n      id:          `remotive-${id}`,\n      title,\n      company:     job.company_name || '',\n      link:        job.url || '',\n      source:      'Remotive',\n      type:        job.job_type || 'remote',\n      location:    location || 'Worldwide',\n      description: desc.substring(0, 500),\n      date:        job.publication_date || new Date().toISOString(),\n      salary:      job.salary || 'Not specified',\n      tags:        (job.tags || []).join(', '),\n    } });\n  }\n  await new Promise(r => setTimeout(r, DELAYS.default_delay_ms));\n}\n\nconsole.log(`Remotive: ${allJobs.length} jobs`);\nreturn allJobs.length > 0 ? allJobs : [{ json: { _empty: true, source: 'Remotive' } }];"
+      },
+      "id": "4ad6e3dd-5d83-4f8d-9f12-b9e7e347734a",
+      "name": "🌐 Remotive — Fetch & Filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1152,
+        14272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── REMOTEOK SCRAPER ────────────────────────────────────────────\n// Free public JSON API, no auth required.\n// Single compiled RegExp for keyword matching.\n\nconst config   = $('⚙️ Central Pipeline Config1').first().json;\nconst KEYWORDS = config.job_keywords;\nconst RETRY    = config.retry_config;\n\nconst keywordRegex = new RegExp(KEYWORDS.join('|'), 'i');\n\nasync function fetchWithRetry(url, opts, attempts, backoff) {\n  for (let i = 0; i < attempts; i++) {\n    try {\n      return await this.helpers.httpRequest({ ...opts, url });\n    } catch (e) {\n      if (i === attempts - 1) throw e;\n      await new Promise(r => setTimeout(r, backoff * Math.pow(3, i)));\n    }\n  }\n}\n\nlet data;\ntry {\n  data = await fetchWithRetry.call(this,\n    'https://remoteok.com/api',\n    { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; n8n-job-bot/2.0)' }, json: true },\n    RETRY.retry_attempts, RETRY.retry_backoff_ms\n  );\n} catch (e) {\n  console.error(`RemoteOK failed: ${e.message}`);\n  return [{ json: { _empty: true, source: 'RemoteOK', error: e.message } }];\n}\n\nconst jobs = Array.isArray(data) ? data.slice(1) : [];\n\nconst filtered = jobs\n  .filter(job => {\n    if (!job.position) return false;\n    const text = `${job.position} ${(job.tags || []).join(' ')}`;\n    return keywordRegex.test(text);\n  })\n  .map(job => ({ json: {\n    id:          `remoteok-${job.id}`,\n    title:       job.position,\n    company:     job.company || '',\n    link:        job.url || `https://remoteok.com/l/${job.id}`,\n    source:      'RemoteOK',\n    type:        'remote',\n    location:    job.location || 'Worldwide',\n    description: (job.description || '').replace(/<[^>]+>/g, ' ').substring(0, 500),\n    date:        job.date || new Date().toISOString(),\n    salary:      job.salary_min && job.salary_max ? `$${job.salary_min}-${job.salary_max}` : 'Not specified',\n    tags:        (job.tags || []).join(', '),\n  } }));\n\nconsole.log(`RemoteOK: ${filtered.length} jobs`);\nreturn filtered.length > 0 ? filtered : [{ json: { _empty: true, source: 'RemoteOK' } }];"
+      },
+      "id": "b3780495-0395-4919-ad8a-b74f88b4ee5d",
+      "name": "🌐 RemoteOK — Fetch & Filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1152,
+        14464
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://weworkremotely.com/categories/remote-programming-jobs.rss",
+        "options": {}
+      },
+      "id": "21723664-e173-4fdc-9efd-f4d8a6b2dbde",
+      "name": "📡 WeWorkRemotely RSS Feed",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        928,
+        14656
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── WEWORKREMOTELY FILTER ────────────────────────────────────────\n// Filters RSS items with compiled RegExp.\n\nconst config   = $('⚙️ Central Pipeline Config1').first().json;\nconst KEYWORDS = config.job_keywords;\nconst keywordRegex = new RegExp(KEYWORDS.join('|'), 'i');\n\nconst items = $input.all();\nconst filtered = items\n  .filter(item => {\n    const text = `${item.json.title || ''} ${item.json.contentSnippet || item.json.content || ''}`;\n    return keywordRegex.test(text);\n  })\n  .map((item, i) => ({ json: {\n    id:          `wwr-${item.json.guid || i}`,\n    title:       item.json.title || '',\n    company:     item.json.creator || item.json['dc:creator'] || 'Unknown',\n    link:        item.json.link || '',\n    source:      'WeWorkRemotely',\n    type:        'remote',\n    location:    'Worldwide',\n    description: (item.json.contentSnippet || item.json.content || '').replace(/<[^>]+>/g, ' ').substring(0, 500),\n    date:        item.json.isoDate || item.json.pubDate || new Date().toISOString(),\n    salary:      'Not specified',\n    tags:        '',\n  } }));\n\nconsole.log(`WeWorkRemotely: ${filtered.length} jobs`);\nreturn filtered.length > 0 ? filtered : [{ json: { _empty: true, source: 'WeWorkRemotely' } }];"
+      },
+      "id": "59c94a0c-8be1-4968-bae3-a6ce6a2d2bbc",
+      "name": "🔎 Filter — WeWorkRemotely",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1152,
+        14656
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── HACKERNEWS JOBS SCRAPER ──────────────────────────────────────\n// Scrapes HN /jobs listing page only.\n// For HN item links: fetches the HN item page for description.\n// For external links: stores link WITHOUT fetching external site.\n// Uses compiled RegExp for keyword matching.\n// Polite 300ms delay between HN item page fetches.\n\nconst config   = $('⚙️ Central Pipeline Config1').first().json;\nconst KEYWORDS = config.job_keywords;\nconst LOCS     = config.preferred_locations;\nconst RETRY    = config.retry_config;\nconst DELAYS   = config.rate_limits;\n\nconst keywordRegex  = new RegExp(KEYWORDS.join('|'), 'i');\nconst locationRegex = new RegExp(LOCS.join('|'), 'i');\n\nasync function fetchWithRetry(url, opts, attempts, backoff) {\n  for (let i = 0; i < attempts; i++) {\n    try {\n      return await this.helpers.httpRequest({ ...opts, url });\n    } catch (e) {\n      if (i === attempts - 1) throw e;\n      await new Promise(r => setTimeout(r, backoff * Math.pow(3, i)));\n    }\n  }\n}\n\nlet html;\ntry {\n  html = await fetchWithRetry.call(this,\n    'https://news.ycombinator.com/jobs',\n    { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; n8n-job-bot/2.0)' } },\n    RETRY.retry_attempts, RETRY.retry_backoff_ms\n  );\n} catch (err) {\n  return [{ json: { _empty: true, source: 'HackerNews', error: err.message } }];\n}\n\nif (!html || typeof html !== 'string')\n  return [{ json: { _empty: true, source: 'HackerNews', error: 'empty response' } }];\n\n// Parse job rows\nconst jobRows = [];\nconst rowRegex = /<tr class=\"athing submission\" id=\"(\\d+)\">[\\s\\S]*?<span class=\"titleline\"><a href=\"([^\"]*)\"[^>]*>([\\s\\S]*?)<\\/a>[\\s\\S]*?<span class=\"age\" title=\"([^\"]+)\"/g;\nlet m;\nwhile ((m = rowRegex.exec(html)) !== null) {\n  const itemId   = m[1];\n  let   link     = m[2];\n  const rawTitle = m[3].replace(/<[^>]+>/g, '').trim();\n  const dateStr  = m[4].split(' ')[0];\n  const isHNItem = link.startsWith('item?id=') || link.startsWith('/');\n  if (isHNItem) link = `https://news.ycombinator.com/item?id=${itemId}`;\n  else if (!link.startsWith('http')) link = `https://news.ycombinator.com/${link}`;\n  jobRows.push({ itemId, title: rawTitle, link, date: dateStr, isHNItem });\n}\n\nif (jobRows.length === 0)\n  return [{ json: { _empty: true, source: 'HackerNews', error: 'No rows parsed' } }];\n\n// Keyword filter before fetching\nconst relevant = jobRows.filter(j => keywordRegex.test(j.title));\nconst toProcess = relevant.length > 0 ? relevant : jobRows.slice(0, 20);\n\nconst results = [];\nfor (const job of toProcess) {\n  let description = job.title;\n  let company     = 'Unknown';\n  let salary      = 'Not specified';\n  let location    = 'Worldwide';\n\n  // Extract company from title patterns\n  const ycPat     = job.title.match(/^([^(]+)\\s*\\(YC/);\n  const hirePat   = job.title.match(/^(.+?)\\s+is hiring/i);\n  if (ycPat)     company = ycPat[1].trim();\n  else if (hirePat) company = hirePat[1].trim();\n\n  // Only fetch HN item pages (NOT external links)\n  if (job.isHNItem) {\n    try {\n      const jobHtml = await fetchWithRetry.call(this,\n        job.link,\n        { method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; n8n-job-bot/2.0)' } },\n        RETRY.retry_attempts, RETRY.retry_backoff_ms\n      );\n      if (jobHtml && typeof jobHtml === 'string') {\n        const bodyMatch = jobHtml.match(/<td class=\"pb[^\"]*\"[^>]*>([\\s\\S]{0,3000}?)<\\/td>/);\n        if (bodyMatch) {\n          description = bodyMatch[1].replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().substring(0, 600);\n        }\n        // Salary extraction\n        const salPat = description.match(/\\$[\\d,]+[Kk]?\\s*[-–]\\s*\\$?[\\d,]+[Kk]?/);\n        if (salPat) salary = salPat[0];\n        // Location extraction\n        if (locationRegex.test(description)) {\n          const locMatch = LOCS.find(l => description.toLowerCase().includes(l));\n          if (locMatch) location = locMatch.charAt(0).toUpperCase() + locMatch.slice(1);\n        }\n      }\n    } catch (_) { /* keep defaults */ }\n    await new Promise(r => setTimeout(r, DELAYS.hn_delay_ms));\n  }\n\n  results.push({ json: {\n    id:          `hn-${job.itemId}`,\n    title:       job.title,\n    company,\n    link:        job.link,\n    source:      'HackerNews',\n    type:        'full-time',\n    location,\n    description: description.substring(0, 500),\n    date:        job.date,\n    salary,\n    tags:        '',\n  } });\n}\n\nconsole.log(`HackerNews: ${results.length} jobs`);\nreturn results.length > 0 ? results : [{ json: { _empty: true, source: 'HackerNews' } }];"
+      },
+      "id": "f1980f82-b6bb-4167-a0e8-f338cee9caa4",
+      "name": "🔶 HackerNews Jobs — Scrape & Filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1152,
+        14848
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── GLASSDOOR URL GENERATOR ──────────────────────────────────────\n// Generates search URLs and passes them as a list to the scraper.\n\nconst config     = $('⚙️ Central Pipeline Config1').first().json;\nconst JOB_TITLES = config.glassdoor_job_titles;\nconst LOCATIONS  = config.glassdoor_locations;\n\nconst startUrls = [];\nfor (const loc of LOCATIONS) {\n  for (const title of JOB_TITLES) {\n    const slug  = title.replace(/\\s+/g, '-');\n    const url   = `https://www.glassdoor.co.in/Job/${loc.label.toLowerCase().replace(/\\s+/g,'-')}-${slug}-jobs-SRCH_IL.0,${loc.label.length}_${loc.locType}${loc.locId}_KO${loc.label.length+1},${loc.label.length+1+title.length}.htm?fromAge=3&remoteWorkType=1`;\n    startUrls.push({ url });\n  }\n}\n\nconsole.log(`Glassdoor: ${startUrls.length} URLs generated`);\nreturn [{ json: {\n  startUrls,\n  apify_token: config.apify_token,\n} }];"
+      },
+      "id": "8e9df3dc-9cb2-42a0-84fc-0de81b7d3873",
+      "name": "🗂️ Glassdoor — Generate URLs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        928,
+        15232
+      ]
+    },
+    {
+      "parameters": {
+        "numberInputs": 6
+      },
+      "id": "4c4fd9ee-b638-4dcc-a029-72c5c9a85460",
+      "name": "🔀 Merge All Sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1376,
+        14688
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ══════════════════════════════════════════════════════════════\n// ⚙️ CENTRAL PIPELINE CONFIG — Single source of truth\n// ══════════════════════════════════════════════════════════════\n// 🔑 SETUP: Replace all YOUR_* placeholders below with your actual keys.\n// See README.md for where to obtain each credential.\n\n// ── API KEYS ────────────────────────────────────────────────────\nconst RAPIDAPI_KEY  = 'YOUR_RAPIDAPI_KEY';      // https://rapidapi.com → JSearch API\nconst APIFY_TOKEN   = 'YOUR_APIFY_TOKEN';        // https://console.apify.com → Settings → Integrations\n\n// ── JOB KEYWORDS (compiled into single RegExp downstream) ───────\nconst JOB_KEYWORDS = [\n  'software engineer', 'software developer',\n  'backend engineer', 'backend developer',\n  'python developer', 'python engineer',\n  'ai engineer', 'machine learning engineer', 'ml engineer',\n  'generative ai', 'genai', 'llm engineer', 'llm developer',\n  'rag engineer', 'data engineer', 'databricks', 'pyspark',\n  'full stack developer', 'full stack engineer',\n  'founding engineer', 'applied ai',\n];\n\n// ── YOUR SKILLS (for scoring) ────────────────────────────────────\nconst YOUR_SKILLS = [\n  'python', 'fastapi', 'django', 'flask', 'pyspark', 'spark',\n  'databricks', 'delta lake', 'generative ai', 'genai', 'llm',\n  'rag', 'openai', 'llama', 'machine learning', 'nlp',\n  'aws', 'azure', 'gcp', 'react', 'javascript', 'sql',\n  'postgresql', 'mongodb', 'redis', 'docker', 'rest api',\n  'data pipeline', 'data engineering',\n];\n\n// ── PREFERRED LOCATIONS ──────────────────────────────────────────\nconst PREFERRED_LOCATIONS = [\n  'worldwide', 'anywhere', 'remote', 'international',\n  'india', 'bangalore', 'bengaluru',\n  'united states', 'europe', 'united kingdom',\n  'canada', 'singapore', 'uae',\n];\n\n// ── SOURCE WEIGHTS (for scoring) ────────────────────────────────\nconst SOURCE_WEIGHTS = {\n  hackernews:      1.5,\n  remoteok:        1.3,\n  remotive:        1.2,\n  weworkremotely:  1.2,\n  glassdoor:       1.0,\n  jsearch:         0.8,\n};\n\n// ── JSEARCH QUERIES ──────────────────────────────────────────────\nconst JSEARCH_QUERIES = [\n  { query: 'software engineer',          remote: 'true' },\n  { query: 'backend developer',          remote: 'true' },\n  { query: 'python developer',           remote: 'true' },\n  { query: 'data engineer',             remote: 'true' },\n  { query: 'machine learning engineer', remote: 'true' },\n  { query: 'AI engineer',               remote: 'true' },\n  { query: 'LLM engineer',              remote: 'true' },\n  { query: 'generative AI engineer',    remote: 'true' },\n  { query: 'software engineer',         remote: 'false', country: 'in' },\n  { query: 'data engineer',             remote: 'false', country: 'in' },\n  { query: 'AI engineer',               remote: 'false', country: 'in' },\n];\n\n// ── REMOTIVE QUERIES ─────────────────────────────────────────────\nconst REMOTIVE_QUERIES = [\n  'software engineer',\n  'data engineer',\n  'machine learning',\n  'llm generative ai',\n];\n\n// ── GLASSDOOR CONFIG ─────────────────────────────────────────────\nconst GLASSDOOR_JOB_TITLES = [\n  'software engineer', 'data engineer',\n  'machine learning engineer', 'python developer',\n  'backend engineer', 'fullstack engineer',\n  'ai engineer',\n];\n\nconst GLASSDOOR_LOCATIONS = [\n  { label: 'India',          locId: 'IN115',     locType: 'N' },\n  { label: 'United States',  locId: 'IN1',       locType: 'N' },\n  { label: 'United Kingdom', locId: 'IN2',       locType: 'N' },\n  { label: 'Germany',        locId: 'IN96',      locType: 'N' },\n  { label: 'Canada',         locId: 'IN3',       locType: 'N' },\n  { label: 'Singapore',      locId: 'IC3235921', locType: 'C' },\n  { label: 'Australia',      locId: 'IN16',      locType: 'N' },\n];\n\n// ── RETRY CONFIG ─────────────────────────────────────────────────\nconst RETRY_CONFIG = {\n  retry_attempts:    3,\n  retry_backoff_ms:  1000,\n};\n\n// ── RATE LIMITS ──────────────────────────────────────────────────\nconst RATE_LIMITS = {\n  jsearch_delay_ms:     500,\n  hn_delay_ms:          300,\n  default_delay_ms:     200,\n};\n\n// ── SCORING ──────────────────────────────────────────────────────\nconst SCORING_WEIGHTS = {\n  base:              5,\n  skill_match:       1,   // per skill, capped at 3\n  ai_ml_title:       2,\n  data_eng_title:    1,\n  preferred_location:1,\n  max_score:         10,\n};\n\nreturn [{ json: {\n  rapidapi_key:        RAPIDAPI_KEY,\n  apify_token:         APIFY_TOKEN,\n  job_keywords:        JOB_KEYWORDS,\n  your_skills:         YOUR_SKILLS,\n  preferred_locations: PREFERRED_LOCATIONS,\n  source_weights:      SOURCE_WEIGHTS,\n  jsearch_queries:     JSEARCH_QUERIES,\n  remotive_queries:    REMOTIVE_QUERIES,\n  glassdoor_job_titles:GLASSDOOR_JOB_TITLES,\n  glassdoor_locations: GLASSDOOR_LOCATIONS,\n  retry_config:        RETRY_CONFIG,\n  rate_limits:         RATE_LIMITS,\n  scoring_weights:     SCORING_WEIGHTS,\n  pipeline_start_time: new Date().toISOString(),\n} }];"
+      },
+      "id": "a9a4d4b8-7f30-4880-aeb2-d03e746fc8d0",
+      "name": "⚙️ Central Pipeline Config1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        14752
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── GLASSDOOR — BRIGHT DATA TRIGGER ─────────────────────────────\n// Fires one Bright Data scrape job per title+location combo.\n// Returns snapshot_ids for polling node.\n\nconst config      = $('⚙️ Central Pipeline Config1').first().json;\nconst BD_TOKEN    = config.brightdata_token;     // Set YOUR_BRIGHTDATA_TOKEN in Central Config\nconst JOB_TITLES  = config.glassdoor_job_titles;\nconst LOCATIONS   = config.glassdoor_locations;\nconst RETRY       = config.retry_config;\n\n// Build search combos — keep small to control cost\nconst SEARCHES = [];\nfor (const loc of LOCATIONS) {\n  for (const title of JOB_TITLES) {\n    SEARCHES.push({ keyword: title, location: loc.label, country: loc.country_code || 'US' });\n  }\n}\n\nasync function fetchWithRetry(url, opts, attempts, backoff) {\n  for (let i = 0; i < attempts; i++) {\n    try {\n      return await this.helpers.httpRequest({ ...opts, url });\n    } catch (e) {\n      const status = e?.response?.status;\n      if (i < attempts - 1 && (status === 429 || status >= 500 || !status)) {\n        await new Promise(r => setTimeout(r, backoff * Math.pow(2, i)));\n        continue;\n      }\n      throw e;\n    }\n  }\n}\n\nconst snapshotIds = [];\nconst errors      = [];\n\nfor (const search of SEARCHES) {\n  try {\n    const resp = await fetchWithRetry.call(this,\n      'https://api.brightdata.com/datasets/v3/trigger?dataset_id=gd_lpfbbndm1xnopbrcr0&include_errors=true&type=discover_new&discover_by=keyword&limit_per_input=10',\n      {\n        method:  'POST',\n        headers: {\n          'Authorization': `Bearer ${BD_TOKEN}`,\n          'Content-Type':  'application/json',\n        },\n        body: {\n          input: [{\n            keyword:  search.keyword,\n            location: search.location,\n            country:  search.country,\n          }],\n          custom_output_fields: [\n            'url', 'company_name', 'company_rating',\n            'job_title', 'job_location', 'company_website',\n            'salary_estimate', 'job_description', 'date_posted',\n          ],\n        },\n        json: true,\n      },\n      RETRY.retry_attempts, RETRY.retry_backoff_ms\n    );\n    if (resp?.snapshot_id) {\n      snapshotIds.push({ snapshot_id: resp.snapshot_id, search });\n      console.log(`Triggered: ${search.keyword}/${search.location} → ${resp.snapshot_id}`);\n    } else {\n      errors.push({ search, error: 'No snapshot_id in response', resp });\n    }\n  } catch (e) {\n    errors.push({ search, error: e.message });\n    console.warn(`Trigger failed: ${search.keyword}/${search.location}: ${e.message}`);\n  }\n  await new Promise(r => setTimeout(r, 200));\n}\n\nconsole.log(`Triggered ${snapshotIds.length} snapshots, ${errors.length} errors`);\n\nif (snapshotIds.length === 0) {\n  return [{ json: { _empty: true, source: 'Glassdoor', error: 'No snapshots triggered', errors } }];\n}\n\nreturn snapshotIds.map(s => ({ json: s }));"
+      },
+      "id": "1604eddc-a4c0-45e0-8aea-6811b70d691e",
+      "name": "🗂️ Glassdoor — Bright Data Trigger1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        864,
+        15440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── GLASSDOOR — POLL ALL SNAPSHOTS UNTIL READY ───────────────────\n// Receives N items each with a snapshot_id.\n// Polls all of them until ready (max 10 min total).\n// Returns all snapshot_ids that are ready.\n\nconst config   = $('⚙️ Central Pipeline Config1').first().json;\nconst BD_TOKEN = config.brightdata_token;\n\nconst items = $input.all();\n\n// Filter out _empty passthrough\nconst snapshots = items\n  .filter(i => i.json.snapshot_id)\n  .map(i => ({ snapshot_id: i.json.snapshot_id, search: i.json.search, ready: false }));\n\nif (snapshots.length === 0) {\n  return [{ json: { _empty: true, source: 'Glassdoor', error: 'No snapshots to poll' } }];\n}\n\nconst MAX_WAIT_MS  = 10 * 60 * 1000; // 10 minutes max\nconst POLL_INTERVAL = 15 * 1000;     // poll every 15 seconds\nconst start = Date.now();\n\nwhile (Date.now() - start < MAX_WAIT_MS) {\n  const pending = snapshots.filter(s => !s.ready);\n  if (pending.length === 0) break;\n\n  for (const snap of pending) {\n    try {\n      const resp = await this.helpers.httpRequest({\n        method: 'GET',\n        url:    `https://api.brightdata.com/datasets/v3/progress/${snap.snapshot_id}`,\n        headers: { 'Authorization': `Bearer ${BD_TOKEN}` },\n        json:    true,\n        returnFullResponse:     true,\n        ignoreHttpStatusErrors: true,\n      });\n      const status = resp.body?.status;\n      console.log(`Snapshot ${snap.snapshot_id}: ${status}`);\n      if (status === 'ready') snap.ready = true;\n    } catch (e) {\n      console.warn(`Poll error for ${snap.snapshot_id}: ${e.message}`);\n    }\n  }\n\n  const stillPending = snapshots.filter(s => !s.ready);\n  if (stillPending.length === 0) break;\n  console.log(`Waiting... ${stillPending.length} snapshots still pending`);\n  await new Promise(r => setTimeout(r, POLL_INTERVAL));\n}\n\nconst ready = snapshots.filter(s => s.ready);\nconst timedOut = snapshots.filter(s => !s.ready);\nconsole.log(`Ready: ${ready.length}, Timed out: ${timedOut.length}`);\n\nif (ready.length === 0) {\n  return [{ json: { _empty: true, source: 'Glassdoor', error: 'All snapshots timed out' } }];\n}\n\nreturn ready.map(s => ({ json: { snapshot_id: s.snapshot_id, search: s.search } }));"
+      },
+      "id": "665bb6bb-a5d9-41b9-9db5-db2212b9b7c1",
+      "name": "🔄 Glassdoor — Poll Until Ready1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1088,
+        15440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── GLASSDOOR — FETCH RESULTS & NORMALISE ────────────────────────\n// Fetches each ready snapshot and normalises to pipeline schema.\n// Deduplicates across snapshots.\n// Outputs same shape as all other scrapers.\n\nconst config      = $('⚙️ Central Pipeline Config1').first().json;\nconst BD_TOKEN    = config.brightdata_token;\nconst KEYWORDS    = config.job_keywords;\nconst RETRY       = config.retry_config;\n\nconst keywordRegex = new RegExp(KEYWORDS.join('|'), 'i');\n\nconst items = $input.all();\nconst snapshots = items.filter(i => i.json.snapshot_id);\n\nif (snapshots.length === 0) {\n  return [{ json: { _empty: true, source: 'Glassdoor', error: 'No ready snapshots' } }];\n}\n\nasync function fetchWithRetry(url, opts, attempts, backoff) {\n  for (let i = 0; i < attempts; i++) {\n    try {\n      return await this.helpers.httpRequest({ ...opts, url });\n    } catch (e) {\n      const status = e?.response?.status;\n      if (i < attempts - 1 && (status === 429 || status >= 500 || !status)) {\n        await new Promise(r => setTimeout(r, backoff * Math.pow(2, i)));\n        continue;\n      }\n      throw e;\n    }\n  }\n}\n\nconst allResults = [];\nconst seen       = new Set();\n\nfor (const item of snapshots) {\n  const { snapshot_id } = item.json;\n  let data;\n  try {\n    data = await fetchWithRetry.call(this,\n      `https://api.brightdata.com/datasets/v3/snapshot/${snapshot_id}?format=json`,\n      {\n        method:  'GET',\n        headers: { 'Authorization': `Bearer ${BD_TOKEN}` },\n        json:    true,\n      },\n      RETRY.retry_attempts, RETRY.retry_backoff_ms\n    );\n  } catch (e) {\n    console.warn(`Fetch failed for ${snapshot_id}: ${e.message}`);\n    continue;\n  }\n\n  const jobs = Array.isArray(data) ? data : [];\n  console.log(`Snapshot ${snapshot_id}: ${jobs.length} raw jobs`);\n\n  for (const job of jobs) {\n    const title   = (job.job_title    || '').trim();\n    const company = (job.company_name || '').split('\\n')[0].trim();\n    const link    = job.url || job.company_website || '';\n    if (!title) continue;\n\n    const dedupeKey = link || `${title}||${company}`;\n    if (seen.has(dedupeKey)) continue;\n    seen.add(dedupeKey);\n\n    const desc = (job.job_description || '').substring(0, 500);\n    if (!keywordRegex.test(`${title} ${desc}`)) continue;\n\n    allResults.push({ json: {\n      id:          `glassdoor-${dedupeKey}`,\n      title,\n      company,\n      link,\n      source:      'Glassdoor',\n      type:        'full-time',\n      location:    job.job_location   || 'Not specified',\n      description: [title, company, job.job_location, desc]\n                     .filter(Boolean).join(' | ').substring(0, 500),\n      date:        job.date_posted    || new Date().toISOString(),\n      salary:      job.salary_estimate || 'Not specified',\n      tags:        '',\n    }});\n  }\n}\n\nconsole.log(`Glassdoor: ${allResults.length} jobs after dedup & keyword filter`);\nreturn allResults.length > 0\n  ? allResults\n  : [{ json: { _empty: true, source: 'Glassdoor', error: 'No jobs after filtering' } }];"
+      },
+      "id": "a35ec3b5-9771-499d-96c7-84f327543306",
+      "name": "🕷️ Glassdoor — Fetch & Normalise1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1312,
+        15440
+      ]
+    }
+  ],
+  "connections": {
+    "🔍 JSearch — Fetch & Normalise1": {
+      "main": [
+        [
+          {
+            "node": "🔀 Merge All Sources",
+            "type": "main",
+            "index": 4
+          }
+        ]
+      ]
+    },
+    "🕷️ Glassdoor — Apify Scraper2": {
+      "main": [
+        [
+          {
+            "node": "🔀 Merge All Sources",
+            "type": "main",
+            "index": 5
+          }
+        ]
+      ]
+    },
+    "🧹 Global Dedupe & Score1": {
+      "main": [
+        [
+          {
+            "node": "🔽 Filter Valid Jobs1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🔽 Filter Valid Jobs1": {
+      "main": [
+        [
+          {
+            "node": "🔎 Airtable — Check Duplicate1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "📊 Filter Stats Item1": {
+      "main": [
+        [
+          {
+            "node": "📊 Pipeline Summary1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🔎 Airtable — Check Duplicate1": {
+      "main": [
+        [
+          {
+            "node": "🆕 Filter New Jobs Only1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🆕 Filter New Jobs Only1": {
+      "main": [
+        [
+          {
+            "node": "📦 Batch Jobs (10)1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "📦 Batch Jobs (10)1": {
+      "main": [
+        [
+          {
+            "node": "💾 Save to Airtable (Batch)1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "💾 Save to Airtable (Batch)1": {
+      "main": [
+        [
+          {
+            "node": "📦 Batch Jobs (10)1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "📊 Pipeline Summary1": {
+      "main": [
+        [
+          {
+            "node": "📬 Notify — Telegram1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "⏰ Schedule: Every 12 Hours": {
+      "main": [
+        [
+          {
+            "node": "⚙️ Central Pipeline Config1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🌐 Remotive — Fetch & Filter": {
+      "main": [
+        [
+          {
+            "node": "🔀 Merge All Sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🌐 RemoteOK — Fetch & Filter": {
+      "main": [
+        [
+          {
+            "node": "🔀 Merge All Sources",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "📡 WeWorkRemotely RSS Feed": {
+      "main": [
+        [
+          {
+            "node": "🔎 Filter — WeWorkRemotely",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🔎 Filter — WeWorkRemotely": {
+      "main": [
+        [
+          {
+            "node": "🔀 Merge All Sources",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "🔶 HackerNews Jobs — Scrape & Filter": {
+      "main": [
+        [
+          {
+            "node": "🔀 Merge All Sources",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "🗂️ Glassdoor — Generate URLs": {
+      "main": [
+        [
+          {
+            "node": "🕷️ Glassdoor — Apify Scraper2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🔀 Merge All Sources": {
+      "main": [
+        [
+          {
+            "node": "🧹 Global Dedupe & Score1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "⚙️ Central Pipeline Config1": {
+      "main": [
+        [
+          {
+            "node": "🌐 Remotive — Fetch & Filter",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "🌐 RemoteOK — Fetch & Filter",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "📡 WeWorkRemotely RSS Feed",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "🔶 HackerNews Jobs — Scrape & Filter",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "🔍 JSearch — Fetch & Normalise1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "🗂️ Glassdoor — Generate URLs",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "🗂️ Glassdoor — Bright Data Trigger1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🗂️ Glassdoor — Bright Data Trigger1": {
+      "main": [
+        [
+          {
+            "node": "🔄 Glassdoor — Poll Until Ready1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🔄 Glassdoor — Poll Until Ready1": {
+      "main": [
+        [
+          {
+            "node": "🕷️ Glassdoor — Fetch & Normalise1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "4944fdccaa4881d0bab065dc56d010b034b3315b37e80194a69f31a83d8f0655"
+  }
+}
